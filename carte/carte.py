@@ -5,8 +5,9 @@ Options (env) : REFUGE="nom du refuge"  PRENOM="..."
 import base64, heapq, io, json, math, os, subprocess, urllib.parse, urllib.request
 from html import escape
 
-REFUGE = os.environ.get("REFUGE", "")
-PRENOM = os.environ.get("PRENOM", "")
+REFUGE = os.environ.get("REFUGE", "Refuge des Prés")
+PRENOM = os.environ.get("PRENOM", "Laureline")
+HUT = (45.763128, 6.701588)                    # Refuge des Prés (géocodage IGN)
 BBOX = (45.740, 6.690, 45.800, 6.750)          # sud, ouest, nord, est
 START = (45.79530, 6.71798)                    # parking de Notre-Dame de la Gorge (géocodage IGN)
 UA = {"User-Agent": "carte-rando/1.0"}
@@ -38,19 +39,21 @@ def route():
     lacs = [points(f["geometry"]) for f in ign("plan_d_eau") if "Jovet" in str(f["properties"].get("toponyme"))]
     pts = min(lacs, key=lambda l: min(dist(START, p) for p in l))      # le premier lac atteint
     lake = (sum(p[0] for p in pts)/len(pts), sum(p[1] for p in pts)/len(pts))
-    src = min(graph, key=lambda p: dist(START, p))
-    best, prev, todo = {src: 0}, {}, [(0, src)]
-    while todo:
-        d, n = heapq.heappop(todo)
-        for m in graph[n]:
-            nd = d + dist(n, m)
-            if nd < best.get(m, 1e12):
-                best[m], prev[m] = nd, n; heapq.heappush(todo, (nd, m))
-    dst = min(best, key=lambda p: dist(lake, p))
-    print(f"fin du sentier à {dist(lake, dst):.0f} m du centre du lac ; départ à {dist(START, src):.0f} m du parking")
-    path = [dst]
-    while path[-1] != src: path.append(prev[path[-1]])
-    return path[::-1], best[dst]
+    def leg(a, b):
+        src = min(graph, key=lambda p: dist(a, p))
+        best, prev, todo = {src: 0}, {}, [(0, src)]
+        while todo:
+            d, n = heapq.heappop(todo)
+            for m in graph[n]:
+                nd = d + dist(n, m)
+                if nd < best.get(m, 1e12):
+                    best[m], prev[m] = nd, n; heapq.heappush(todo, (nd, m))
+        dst = min(best, key=lambda p: dist(b, p))
+        print(f"départ à {dist(a, src):.0f} m, arrivée à {dist(b, dst):.0f} m du point visé")
+        path = [dst]
+        while path[-1] != src: path.append(prev[path[-1]])
+        return path[::-1], best[dst]
+    return leg(START, HUT), leg(HUT, lake)
 
 def climb(path):
     step = max(1, len(path)//150)
@@ -60,11 +63,11 @@ def climb(path):
     z = json.loads(get("https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?" + q))["elevations"]
     return sum(max(0, b-a) for a, b in zip(z, z[1:])), z[0], z[-1]
 
-def carte(path, zoom=15):
-    from PIL import Image, ImageDraw
+def carte(montee, lacs, zoom=15):
+    from PIL import Image, ImageDraw, ImageFont
     px = lambda p: ((p[1]+180)/360*256*2**zoom,
                     (1-math.asinh(math.tan(math.radians(p[0])))/math.pi)/2*256*2**zoom)
-    xy = [px(p) for p in path]
+    xy = [px(p) for p in montee + lacs]
     xs, ys = zip(*xy)
     w, h = max(xs)-min(xs)+320, max(ys)-min(ys)+240
     ratio = 1.05                                   # largeur / hauteur du cadre
@@ -78,10 +81,17 @@ def carte(path, zoom=15):
                    f"&TILEMATRIX={zoom}&TILEROW={ty}&TILECOL={tx}")
             img.paste(Image.open(io.BytesIO(get(url))).convert("RGB"), (int(tx*256-x0), int(ty*256-y0)))
     d = ImageDraw.Draw(img)
-    line = [(x-x0, y-y0) for x, y in xy]
-    d.line(line, fill="white", width=14, joint="curve"); d.line(line, fill="#d7261e", width=8, joint="curve")
-    for x, y in (line[0], line[-1]):
-        d.ellipse((x-14, y-14, x+14, y+14), fill="#d7261e", outline="white", width=4)
+    pix = lambda p: (px(p)[0]-x0, px(p)[1]-y0)
+    for path, color in ((montee, "#e8730c"), (lacs, "#d7261e")):
+        line = [pix(p) for p in path]
+        d.line(line, fill="white", width=14, joint="curve"); d.line(line, fill=color, width=8, joint="curve")
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
+    for point, color, nom in ((montee[0], "#e8730c", "Parking"), (HUT, "#14264a", REFUGE), (lacs[-1], "#d7261e", "Lacs Jovet")):
+        x, y = pix(point)
+        d.ellipse((x-15, y-15, x+15, y+15), fill=color, outline="white", width=4)
+        droite = nom != REFUGE
+        d.text((x+24 if droite else x-24, y), nom, font=font, anchor="lm" if droite else "rm",
+               fill="#14264a", stroke_width=5, stroke_fill="white")
     buf = io.BytesIO(); img.save(buf, "PNG")
     return base64.b64encode(buf.getvalue()).decode()
 
@@ -98,7 +108,7 @@ RECTO = f"""<section class="recto">
 <g transform="translate(560 370)"><rect width="130" height="80" fill="#6b4329"/><path d="M-16 4L65 -52L146 4Z" fill="#fff"/>
 <rect x="20" y="26" width="28" height="26" fill="#ffc95c"/><rect x="82" y="26" width="28" height="54" fill="#3a2417"/></g>
 </svg>
-<div class="titre"><p>{escape('Pour ' + PRENOM) if PRENOM else 'Pour toi'}</p><h1>Une nuit en refuge<br>&amp; une fondue</h1>
+<div class="titre"><p>{escape('Joyeux anniversaire ' + PRENOM) if PRENOM else 'Pour toi'}</p><h1>Une nuit en refuge<br>&amp; une fondue</h1>
 <p class="date">Mardi 29 décembre 2026{' · ' + escape(REFUGE) if REFUGE else ''}</p></div>
 <p class="bas">Au programme : rando avec vue panoramique sur les lacs Jovet gelés</p></section>"""
 
@@ -113,11 +123,16 @@ h1{font-size:29pt;line-height:1.1;margin:2mm 0}.date{font-size:13pt;color:#ffd98
 .verso h2{font-size:17pt;margin-bottom:5mm}.verso p{font-size:10.5pt;margin-bottom:4mm}small{font-size:7.5pt;color:#555}"""
 
 def verso():
-    path, length = route()
-    up, z0, z1 = climb(path)
-    img = carte(path)
-    return f"""<section class="verso"><img src="data:image/png;base64,{img}"><div><h2>Notre-Dame de la Gorge → lacs Jovet</h2>
-<p><b>{f'{length/1000:.1f}'.replace('.', ',')} km</b> à l'aller</p><p><b>+{up:.0f} m</b> de dénivelé</p><p>De {z0:.0f} m à {z1:.0f} m</p>
+    etapes = route()
+    img = carte(etapes[0][0], etapes[1][0])
+    blocs = ""
+    for titre, couleur, (path, length) in zip(("Parking → refuge", "Refuge → lacs Jovet"), ("#e8730c", "#d7261e"), etapes):
+        up, z0, z1 = climb(path)
+        km = f"{length/1000:.1f}".replace(".", ",")
+        print(titre, km, "km", round(up), "m", round(z0), "->", round(z1))
+        blocs += f'<p><b style="color:{couleur}">{titre}</b><br>{km} km · +{up:.0f} m<br>de {z0:.0f} m à {z1:.0f} m</p>'
+    return f"""<section class="verso"><img src="data:image/png;base64,{img}"><div><h2>Notre itinéraire</h2>
+{blocs}
 <p><small>Itinéraire d'été. En hiver, à valider avec le refuge et le bulletin avalanche.</small></p>
 <p><small>Fond : Plan IGN © IGN-Géoplateforme<br>Tracé : d'après la BD TOPO © IGN</small></p></div></section>"""
 
